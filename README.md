@@ -7,7 +7,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | [`reports/`](reports) | [4090 训练报告](reports/real_training_report.md)、[A100 实验计划](reports/a100_experiment_plan.md)、[A100 实验报告](reports/a100_training_report.md)、[Qwen A100 实验报告](reports/qwen_training_report.md) |
-| [`scripts/`](scripts) | SenseNova 的容器启动、Ray 启动、实验执行与资源采样脚本，[`configs/`](scripts/configs) 中的实验配置，MagicBrush 子集生成脚本，性能、数值、资源与释放的汇总及审查脚本；[`qwen/`](scripts/qwen) 下存放 Qwen-Image-Edit 的容器启动脚本、完整规模实验队列与汇总脚本（[`qwen/real_run/`](scripts/qwen/real_run)）及 DiffSynth 参考对照脚本（[`qwen/reference/`](scripts/qwen/reference)） |
+| [`scripts/`](scripts) | SenseNova 的容器启动、Ray 启动、实验执行与资源采样脚本，[`configs/`](scripts/configs) 中的实验配置，MagicBrush 子集生成脚本，自包含逐样本记录与固定 schema ID 离线汇总工具 [`baseline_tracker.py`](scripts/baseline_tracker.py)，面向最终提交的 `cache-off` / `cache-on` 实际负载对照与汇总脚本 [`run_final_benchmark.py`](scripts/run_final_benchmark.py)，性能、数值、资源与释放的汇总及审查脚本；[`qwen/`](scripts/qwen) 下存放 Qwen-Image-Edit 的容器启动脚本、完整规模实验队列与汇总脚本（[`qwen/real_run/`](scripts/qwen/real_run)）及 DiffSynth 参考对照脚本（[`qwen/reference/`](scripts/qwen/reference)） |
 | `raw/` | 不在分支中；从 Release 下载原始日志压缩包并解压到此目录后，报告中的日志链接即可打开 |
 
 ## 版本
@@ -59,3 +59,50 @@ zstd -dc task17-qwen-a100-raw-20261120.tar.zst | tar -xf - -C raw
 4090 实验的执行步骤见 [4090 训练报告第 7 节](reports/real_training_report.md#7-复跑方法)。SenseNova A100 实验的环境准备、各组配置与执行入口见 [A100 实验计划](reports/a100_experiment_plan.md)和 [A100 实验报告](reports/a100_training_report.md)：[`run_a100.py`](scripts/run_a100.py) 按 `--stage` 执行一组实验，[`run_a100_campaign.sh`](scripts/run_a100_campaign.sh) 按日期、每个 rank 的缓存预算（GiB）和阶段列表顺序执行并在结束时审查全部实验。Qwen-Image-Edit A100 实验的镜像构建、GPU 单元测试、DiffSynth 参考对照及 13 次完整规模队列复跑步骤见 [Qwen A100 实验报告第 8 节](reports/qwen_training_report.md#8-复跑方法)：[`run_campaign.py`](scripts/qwen/real_run/run_campaign.py) 顺序执行全部 13 次运行，[`summarize.py`](scripts/qwen/real_run/summarize.py) 生成汇总 JSON。
 
 报告中记录的服务器地址与本地同步命令中的连接参数已替换为占位文字；本地命令中的 `/home/xbei/Relax` 为实验时的本地目录，对应本分支的上一级目录结构 `Task17/bounded_condition_cache/real_run`（即 `scripts/`）与 `Relax/output/`（即 `raw/`）。
+
+## 离线基线汇总与最终提交对照
+
+[`baseline_tracker.py`](scripts/baseline_tracker.py) 为自包含的逐样本基线记录与离线汇总工具，仅依赖 Python 标准库、`numpy` 与 `torch`。工具内置 `ConditionTracker` 与 `summarize_baseline_dir`，通过 `TRUSTED_TRACKER_SCHEMAS` 固定受信字典识别 `sensenova` 与 `qwen_image_edit` 两种规范 schema ID（兼容已归档日志标识），校验各 rank 步骤范围一致性后输出 `baseline_summary.json`；对应单元测试位于 [`test_baseline_tracker.py`](scripts/test_baseline_tracker.py)。
+
+```bash
+python scripts/baseline_tracker.py <baseline_stats_dir>
+python scripts/baseline_tracker.py <baseline_stats_dir> --allow-incomplete
+TMPDIR=/work/tmp pytest -v scripts/test_baseline_tracker.py
+```
+
+[`run_final_benchmark.py`](scripts/run_final_benchmark.py) 用于在检出 `feat/frozen-conditioning-cache` 最终提交的双卡 GPU 容器中执行 `cache-off` 与 `cache-on` 实际负载对照及结果汇总。脚本自动校验 `--repo` 工作区 `git status --porcelain` 为空并记录提交 SHA、生效配置、环境依赖、`nvidia-smi`、Ray 任务日志、资源采样 CSV 与 TensorBoard 事件文件：SenseNova 模式通过 `scripts/entrypoint/ray-job.sh` 调用 `scripts/training/diffusion/run-sensenova-i2i-sft-fixed-tiers-8xgpu.sh`（显式注入 `RELAX_SKIP_CLUSTER_CLEANUP=1`、`RAY_NO_WAIT=1`、`CONDITION_CACHE_ENABLED`、`CONDITION_CACHE_MAX_BYTES` 与 `CONDITION_STAGE_METRICS`），Qwen-Image-Edit 模式直接通过 `ray job submit` 提交 `relax.entrypoints.train` 与 `relax.models.qwen_image.sft_adapter.QwenImageEditSFTAdapter`；`summarize` 子命令对比两组运行的逐步 `loss` / `grad_norm`、各 epoch 单步均值、稳态吞吐提升百分比、总训练耗时、缓存命中与在线回源计数及峰值显存；对应单元测试位于 [`test_final_benchmark.py`](scripts/test_final_benchmark.py)。
+
+```bash
+# SenseNova 双卡实际负载对照（依次运行 cache-off 与 cache-on 并输出对比 JSON）
+TMPDIR=/work/tmp python scripts/run_final_benchmark.py pair \
+    --repo /root/Relax \
+    --model-family sensenova \
+    --model-path /models/SenseNova-U1.5-8B-MoT \
+    --data-dir /data/magicbrush-128 \
+    --output /experiments/final-sensenova \
+    --steps 96 --gpus 2 --max-cache-bytes 12884901888 --stage-metrics
+
+# Qwen-Image-Edit 双卡单次运行与离线对比汇总
+TMPDIR=/work/tmp python scripts/run_final_benchmark.py run \
+    --repo /root/Relax \
+    --model-family qwen_image_edit \
+    --mode cache-off \
+    --model-path /qwen/models/Qwen-Image-Edit-2509 \
+    --data-dir /data/magicbrush-128 \
+    --output /qwen/experiments/final-qwen/cache-off \
+    --steps 96 --gpus 2 --max-cache-bytes 2147483648 --stage-metrics
+
+TMPDIR=/work/tmp python scripts/run_final_benchmark.py run \
+    --repo /root/Relax \
+    --model-family qwen_image_edit \
+    --mode cache-on \
+    --model-path /qwen/models/Qwen-Image-Edit-2509 \
+    --data-dir /data/magicbrush-128 \
+    --output /qwen/experiments/final-qwen/cache-on \
+    --steps 96 --gpus 2 --max-cache-bytes 2147483648 --stage-metrics
+
+TMPDIR=/work/tmp python scripts/run_final_benchmark.py summarize \
+    --cache-off /qwen/experiments/final-qwen/cache-off \
+    --cache-on /qwen/experiments/final-qwen/cache-on \
+    --output /qwen/experiments/final-qwen/comparison_summary.json
+```
