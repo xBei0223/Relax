@@ -21,6 +21,7 @@ from run_final_benchmark import (
     RESOURCE_FIELDS,
     SENSENOVA_RAY_JOB_SCRIPT,
     SENSENOVA_RUN_SCRIPT,
+    TB_PROJECT_NAME,
     build_benchmark_spec,
     collect_tensorboard_events,
     compare_benchmark_pair,
@@ -109,6 +110,8 @@ def test_sensenova_command_and_env_generation(tmp_path: Path) -> None:
             "4",
             "--max-cache-bytes",
             "12884901888",
+            "--lr-warmup-iters",
+            "10",
             "--stage-metrics",
         ]
     )
@@ -121,6 +124,12 @@ def test_sensenova_command_and_env_generation(tmp_path: Path) -> None:
         "--fsdp-load-wave-size",
         "1",
         "--use-tensorboard",
+        "--tb-project-name",
+        TB_PROJECT_NAME,
+        "--tb-experiment-name",
+        "out-sensenova-on",
+        "--lr-warmup-iters",
+        "10",
     ]
     env = spec["env"]
     assert env["RELAX_SKIP_CLUSTER_CLEANUP"] == "1"
@@ -251,6 +260,10 @@ def _write_mock_run(
 
     (run_dir / "base-commit.txt").write_text(commit + "\n", encoding="utf-8")
     (run_dir / "status.txt").write_text("SUCCEEDED\n", encoding="utf-8")
+    (run_dir / "walltime.json").write_text(
+        json.dumps({"submit_epoch": 1799999985.0, "finish_epoch": 1800000120.0}) + "\n",
+        encoding="utf-8",
+    )
     (run_dir / "config.json").write_text(
         json.dumps(
             {
@@ -391,6 +404,8 @@ def test_summarize_subcommand_compares_simulated_pair(tmp_path: Path) -> None:
     assert perf["steady_epoch"] == "epoch3"
     assert perf["cache_off_steady_step_seconds"] == pytest.approx(10.0)
     assert perf["cache_on_steady_step_seconds"] == pytest.approx(8.0)
+    assert perf["cache_off_launch_to_first_step_seconds"] == pytest.approx(16.0)
+    assert perf["cache_off_job_wall_seconds"] == pytest.approx(135.0)
     # 10.0 / 8.0 - 1 = +25.0%
     assert perf["steady_throughput_gain_pct"] == pytest.approx(25.0)
     assert perf["steady_step_time_reduction_pct"] == pytest.approx(20.0)
@@ -424,7 +439,7 @@ def test_summarize_subcommand_compares_simulated_pair(tmp_path: Path) -> None:
         compare_benchmark_pair(off_dir, on_dir)
 
 
-def test_collect_tensorboard_events_copies_newer_repo_logs(tmp_path: Path) -> None:
+def test_collect_tensorboard_events_isolates_job_scope_and_log_path(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     tb_src = repo / "tensorboard_log" / "relax" / "exp1"
     tb_src.mkdir(parents=True)
@@ -435,6 +450,86 @@ def test_collect_tensorboard_events_copies_newer_repo_logs(tmp_path: Path) -> No
     ev_file = tb_src / "events.out.tfevents.12345.host"
     ev_file.write_bytes(b"mock-event-bytes")
 
-    copied = collect_tensorboard_events(out_dir, repo, start_epoch)
+    copied = collect_tensorboard_events(out_dir, repo, start_epoch, search_roots=(repo / "tensorboard_log",))
     assert len(copied) == 1
     assert copied[0].read_bytes() == b"mock-event-bytes"
+
+    # 连续运行或共享目录下仅复制指定 job_id 的事件文件，忽略其他并发目录
+    custom_work = tmp_path / "custom_ray_cwd"
+    other_dir = custom_work / "tensorboard_log" / TB_PROJECT_NAME / "job-cache-off"
+    target_dir = custom_work / "tensorboard_log" / TB_PROJECT_NAME / "job-cache-on"
+    other_dir.mkdir(parents=True)
+    target_dir.mkdir(parents=True)
+    (other_dir / "events.out.tfevents.111.host").write_bytes(b"other-job-bytes")
+    (target_dir / "events.out.tfevents.222.host").write_bytes(b"target-job-bytes")
+
+    scoped_out = tmp_path / "scoped_out"
+    scoped_out.mkdir()
+    log_text = f"INFO Saving tensorboard log to tensorboard_log/{TB_PROJECT_NAME}/job-cache-on.\n"
+    scoped_copied = collect_tensorboard_events(
+        scoped_out,
+        repo,
+        start_epoch,
+        job_id="job-cache-on",
+        job_log_text=log_text,
+        search_roots=(custom_work / "tensorboard_log",),
+    )
+    assert len(scoped_copied) == 1
+    assert scoped_copied[0].read_bytes() == b"target-job-bytes"
+
+
+def test_compare_benchmark_pair_rejects_nan_and_nonzero_against_zero_ref(tmp_path: Path) -> None:
+    commit = "c" * 40
+    off_dir = tmp_path / "zero-off"
+    on_dir = tmp_path / "zero-on"
+    times = [5.0, 5.0, 5.0, 5.0]
+    _write_mock_run(
+        off_dir,
+        mode="cache-off",
+        commit=commit,
+        step_times=times,
+        peak_alloc_bytes=1024,
+        peak_reserved_bytes=2048,
+        nvidia_peak_mib=100,
+        include_cache_logs=False,
+    )
+    _write_mock_run(
+        on_dir,
+        mode="cache-on",
+        commit=commit,
+        step_times=times,
+        peak_alloc_bytes=1024,
+        peak_reserved_bytes=2048,
+        nvidia_peak_mib=100,
+        include_cache_logs=False,
+    )
+
+    # 将 cache-off 第 1 步 loss 改为 0.0，cache-on 第 1 步 loss 改为 0.005（小于 0.01 仍须判定为不满足零参考要求）
+    for d in (off_dir / "tensorboard", on_dir / "tensorboard"):
+        for f in d.glob("events.out.tfevents*"):
+            f.unlink()
+
+    def _rewrite_events(tb_dir: Path, first_loss: float) -> None:
+        w = EventFileWriter(str(tb_dir))
+        for step in range(1, 5):
+            vals = [
+                Summary.Value(tag="train/loss", simple_value=first_loss if step == 1 else 1.0),
+                Summary.Value(tag="train/grad_norm", simple_value=0.5),
+                Summary.Value(tag="perf/train_seconds", simple_value=5.0),
+            ]
+            w.add_event(Event(wall_time=1800000000.0 + step, step=step, summary=Summary(value=vals)))
+        w.close()
+
+    _rewrite_events(off_dir / "tensorboard", 0.0)
+    _rewrite_events(on_dir / "tensorboard", 0.005)
+    report = compare_benchmark_pair(off_dir, on_dir)
+    assert report["step_parity"]["train/loss"]["zero_ref_violations"] == 1
+    assert report["step_parity"]["train/loss"]["within_1pct_tolerance"] is False
+    assert report["step_parity"]["train/loss"]["max_rel_diff"] is None
+
+    # 出现 NaN 时立即抛出 ValueError
+    for f in (on_dir / "tensorboard").glob("events.out.tfevents*"):
+        f.unlink()
+    _rewrite_events(on_dir / "tensorboard", float("nan"))
+    with pytest.raises(ValueError, match="Non-finite scalar value"):
+        compare_benchmark_pair(off_dir, on_dir)

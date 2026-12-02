@@ -34,6 +34,8 @@ DEFAULT_CACHE_MAX_BYTES = {
 QWEN_ADAPTER_PATH = "relax.models.qwen_image.sft_adapter.QwenImageEditSFTAdapter"
 SENSENOVA_RAY_JOB_SCRIPT = "scripts/entrypoint/ray-job.sh"
 SENSENOVA_RUN_SCRIPT = "scripts/training/diffusion/run-sensenova-i2i-sft-fixed-tiers-8xgpu.sh"
+TB_PROJECT_NAME = "task17-final-benchmark"
+TB_LOG_DIR_RE = re.compile(r"Saving tensorboard log to ([^\r\n]+?)\.(?:\s|$)")
 RESOURCE_FIELDS = (
     "time",
     "gpu",
@@ -258,6 +260,12 @@ def build_benchmark_spec(args: argparse.Namespace, tmpdir: Path) -> dict[str, An
             "--fsdp-load-wave-size",
             "1",
             "--use-tensorboard",
+            "--tb-project-name",
+            TB_PROJECT_NAME,
+            "--tb-experiment-name",
+            job_id,
+            "--lr-warmup-iters",
+            str(args.lr_warmup_iters),
         ]
     else:
         env_overrides["TRANSFORMER_GRADIENT_CHECKPOINTING"] = "1" if args.transformer_gradient_checkpointing else "0"
@@ -355,6 +363,10 @@ def build_benchmark_spec(args: argparse.Namespace, tmpdir: Path) -> dict[str, An
             "--fsdp-load-wave-size",
             "1",
             "--use-tensorboard",
+            "--tb-project-name",
+            TB_PROJECT_NAME,
+            "--tb-experiment-name",
+            job_id,
             *extra_cli,
         ]
 
@@ -422,11 +434,32 @@ def _run_resource_monitor(csv_path: Path, interval: float) -> None:
             time.sleep(interval)
 
 
+def _discover_ray_working_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for proc in psutil.process_iter(["name", "cmdline", "cwd"], ad_value=None):
+        info = proc.info
+        cwd = info.get("cwd")
+        if not cwd:
+            continue
+        name = str(info.get("name") or "")
+        cmdline = info.get("cmdline") or []
+        is_ray = name in {"raylet", "gcs_server"} or any("ray::" in part or "raylet" in part for part in cmdline)
+        if is_ray:
+            path = Path(cwd)
+            if path not in seen:
+                seen.add(path)
+                dirs.append(path)
+    return dirs
+
+
 def collect_tensorboard_events(
     output_dir: Path,
     repo: Path,
     start_epoch: float,
     *,
+    job_id: str | None = None,
+    job_log_text: str | None = None,
     search_roots: tuple[Path, ...] | None = None,
 ) -> list[Path]:
     tb_dest = output_dir / "tensorboard"
@@ -435,11 +468,52 @@ def collect_tensorboard_events(
     if existing:
         return existing
 
-    copied: list[Path] = []
-    candidates = (
-        list(search_roots) if search_roots is not None else [Path.home() / "tensorboard_log", repo / "tensorboard_log"]
+    base_dirs = [Path.home(), repo, *_discover_ray_working_dirs()] if search_roots is None else []
+    candidates: list[Path] = (
+        list(search_roots) if search_roots is not None else [d / "tensorboard_log" for d in base_dirs]
     )
+
+    logged_dirs: list[Path] = []
+    if job_log_text:
+        for match in TB_LOG_DIR_RE.finditer(job_log_text):
+            raw_dir = Path(match.group(1).strip())
+            if raw_dir.is_absolute():
+                logged_dirs.append(raw_dir)
+            else:
+                search_bases = base_dirs if base_dirs else [r.parent for r in candidates]
+                for base in search_bases:
+                    logged_dirs.append(base / raw_dir)
+
+    copied: list[Path] = []
     seen_sources: set[Path] = set()
+
+    def _copy_from_dir(src_dir: Path, rel_root: Path) -> None:
+        if not src_dir.is_dir():
+            return
+        for event_file in sorted(src_dir.rglob("events.out.tfevents*")):
+            resolved_src = event_file.resolve()
+            if resolved_src in seen_sources:
+                continue
+            seen_sources.add(resolved_src)
+            rel = event_file.relative_to(rel_root)
+            target = tb_dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(resolved_src, target)
+            copied.append(target)
+
+    for logged_dir in logged_dirs:
+        if logged_dir.is_dir():
+            _copy_from_dir(logged_dir, logged_dir)
+    if copied:
+        return copied
+
+    if job_id:
+        for root in candidates:
+            scoped_dir = root / TB_PROJECT_NAME / job_id
+            if scoped_dir.is_dir():
+                _copy_from_dir(scoped_dir, root)
+        return copied
+
     for root in candidates:
         if not root.is_dir():
             continue
@@ -448,7 +522,7 @@ def collect_tensorboard_events(
             if resolved_src in seen_sources:
                 continue
             seen_sources.add(resolved_src)
-            if resolved_src.stat().st_mtime >= start_epoch - 2.0:
+            if resolved_src.stat().st_mtime >= start_epoch - 0.05:
                 rel = event_file.relative_to(root)
                 target = tb_dest / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -494,15 +568,6 @@ def execute_run(args: argparse.Namespace) -> dict[str, Any]:
     }
     process_env.update(spec["env"])
 
-    with (output_dir / "serve-cleanup.log").open("w", encoding="utf-8") as cleanup_log:
-        subprocess.run(
-            ["serve", "shutdown", "-y"],
-            env=process_env,
-            stdout=cleanup_log,
-            stderr=subprocess.STDOUT,
-            check=True,
-        )
-
     start_epoch = time.time()
     (output_dir / "start-time.txt").write_text(
         datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%F %T %Z\n"),
@@ -520,6 +585,7 @@ def execute_run(args: argparse.Namespace) -> dict[str, Any]:
         env=process_env,
     )
     job_id = spec["job_id"]
+    job_logs = ""
     submitted = False
     terminal = False
     try:
@@ -541,13 +607,20 @@ def execute_run(args: argparse.Namespace) -> dict[str, Any]:
                 json.dumps(info.dict(), indent=2, default=str) + "\n",
                 encoding="utf-8",
             )
-            (output_dir / "job.log").write_text(client.get_job_logs(job_id), encoding="utf-8")
+            job_logs = client.get_job_logs(job_id)
+            (output_dir / "job.log").write_text(job_logs, encoding="utf-8")
             terminal = info.status in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.STOPPED}
             if terminal:
                 break
             time.sleep(5.0)
         (output_dir / "status.txt").write_text(info.status.value + "\n", encoding="utf-8")
-        collect_tensorboard_events(output_dir, Path(spec["repo"]), start_epoch)
+        collect_tensorboard_events(
+            output_dir,
+            Path(spec["repo"]),
+            start_epoch,
+            job_id=job_id,
+            job_log_text=job_logs,
+        )
         if info.status != JobStatus.SUCCEEDED:
             raise RuntimeError(f"Benchmark job {job_id} finished with status {info.status.value}")
     finally:
@@ -557,8 +630,13 @@ def execute_run(args: argparse.Namespace) -> dict[str, Any]:
         finally:
             monitor.terminate()
             monitor.wait()
+            end_epoch = time.time()
             (output_dir / "end-time.txt").write_text(
                 datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%F %T %Z\n"),
+                encoding="utf-8",
+            )
+            (output_dir / "walltime.json").write_text(
+                json.dumps({"submit_epoch": start_epoch, "finish_epoch": end_epoch}, indent=2) + "\n",
                 encoding="utf-8",
             )
     return spec
@@ -680,6 +758,38 @@ def _parse_resource_csv(csv_path: Path) -> dict[str, Any] | None:
     }
 
 
+def _parse_run_walltime_bounds(run_dir: Path) -> tuple[float | None, float | None]:
+    walltime_path = run_dir / "walltime.json"
+    if walltime_path.is_file():
+        data = json.loads(walltime_path.read_text(encoding="utf-8"))
+        sub = data.get("submit_epoch")
+        fin = data.get("finish_epoch")
+        return (float(sub) if sub is not None else None, float(fin) if fin is not None else None)
+
+    job_status_path = run_dir / "job-status.json"
+    if job_status_path.is_file():
+        info = json.loads(job_status_path.read_text(encoding="utf-8"))
+        start_ms = info.get("start_time")
+        end_ms = info.get("end_time")
+        start_sec = float(start_ms) / 1000.0 if isinstance(start_ms, (int, float)) and start_ms > 0 else None
+        end_sec = float(end_ms) / 1000.0 if isinstance(end_ms, (int, float)) and end_ms > 0 else None
+        if start_sec is not None or end_sec is not None:
+            return start_sec, end_sec
+
+    tz = ZoneInfo("Asia/Shanghai")
+
+    def _parse_stamp(path: Path) -> float | None:
+        if not path.is_file():
+            return None
+        parts = path.read_text(encoding="utf-8").strip().split()
+        if len(parts) < 2:
+            return None
+        dt = datetime.strptime(f"{parts[0]} {parts[1]}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz)
+        return dt.timestamp()
+
+    return _parse_stamp(run_dir / "start-time.txt"), _parse_stamp(run_dir / "end-time.txt")
+
+
 def summarize_single_run(
     run_dir: Path,
     *,
@@ -709,9 +819,14 @@ def summarize_single_run(
     if eff_steps_per_epoch <= 0:
         raise ValueError("steps_per_epoch must be positive")
 
-    scalars, _ = _read_tensorboard_scalars(resolved_dir)
+    scalars, first_wall = _read_tensorboard_scalars(resolved_dir)
     if "perf/train_seconds" not in scalars or not scalars["perf/train_seconds"]:
         raise ValueError(f"Missing perf/train_seconds scalar in {resolved_dir}")
+    start_bound, end_bound = _parse_run_walltime_bounds(resolved_dir)
+    launch_to_first_step_seconds = (
+        max(0.0, float(first_wall) - start_bound) if first_wall is not None and start_bound is not None else None
+    )
+    job_wall_seconds = max(0.0, end_bound - start_bound) if start_bound is not None and end_bound is not None else None
 
     train_seconds_map = scalars["perf/train_seconds"]
     ordered_steps = sorted(train_seconds_map)
@@ -769,8 +884,11 @@ def summarize_single_run(
         "steps": len(ordered_steps),
         "steps_per_epoch": eff_steps_per_epoch,
         "global_batch_size": eff_batch_size,
+        "first_step_wall_time": first_wall,
+        "launch_to_first_step_seconds": launch_to_first_step_seconds,
         "first_step_seconds": train_seconds_map[ordered_steps[0]],
         "train_seconds_total": sum(train_seconds_map.values()),
+        "job_wall_seconds": job_wall_seconds,
         "epochs": epochs,
         "scalars": scalars,
         "extra_scalars": extra_scalars,
@@ -818,19 +936,38 @@ def compare_benchmark_pair(
             raise ValueError(f"Logged step indices differ for {tag!r}")
         assert off_series is not None and on_series is not None
         sorted_steps = sorted(off_series)
-        abs_diffs = [abs(on_series[s] - off_series[s]) for s in sorted_steps]
-        rel_diffs = [
-            diff / abs(off_series[s]) if off_series[s] != 0.0 else diff
-            for diff, s in zip(abs_diffs, sorted_steps, strict=True)
-        ]
+        abs_diffs: list[float] = []
+        rel_diffs: list[float] = []
+        zero_ref_violations = 0
+        within_tol = True
+        for s in sorted_steps:
+            ref_val = float(off_series[s])
+            cand_val = float(on_series[s])
+            if not (math.isfinite(ref_val) and math.isfinite(cand_val)):
+                raise ValueError(
+                    f"Non-finite scalar value for {tag!r} at step {s}: cache-off={ref_val}, cache-on={cand_val}"
+                )
+            diff = abs(cand_val - ref_val)
+            abs_diffs.append(diff)
+            if ref_val == 0.0:
+                if cand_val != 0.0:
+                    zero_ref_violations += 1
+                    within_tol = False
+                rel_diffs.append(0.0)
+            else:
+                rel = diff / abs(ref_val)
+                if rel > 0.01:
+                    within_tol = False
+                rel_diffs.append(rel)
         max_abs = max(abs_diffs)
-        max_rel = max(rel_diffs)
+        max_rel: float | None = None if zero_ref_violations > 0 else max(rel_diffs)
         step_parity[tag] = {
             "steps": len(sorted_steps),
             "identical_steps": sum(d == 0.0 for d in abs_diffs),
+            "zero_ref_violations": zero_ref_violations,
             "max_abs_diff": max_abs,
             "max_rel_diff": max_rel,
-            "within_1pct_tolerance": max_rel <= 0.01,
+            "within_1pct_tolerance": within_tol,
         }
 
     common_epochs = [ep for ep in off["epochs"] if ep in on["epochs"]]
@@ -898,12 +1035,16 @@ def compare_benchmark_pair(
             "steady_step_time_reduction_pct": steady_reduction_pct,
             "cache_off_first_step_seconds": off["first_step_seconds"],
             "cache_on_first_step_seconds": on["first_step_seconds"],
+            "cache_off_launch_to_first_step_seconds": off["launch_to_first_step_seconds"],
+            "cache_on_launch_to_first_step_seconds": on["launch_to_first_step_seconds"],
             "epoch1_build_cost_seconds": epoch1_build_cost,
             "steady_saving_per_sample_seconds": steady_saving_per_sample,
             "break_even_samples_estimate": break_even_samples,
             "cache_off_total_train_seconds": off["train_seconds_total"],
             "cache_on_total_train_seconds": on["train_seconds_total"],
             "total_train_time_reduction_pct": total_reduction_pct,
+            "cache_off_job_wall_seconds": off["job_wall_seconds"],
+            "cache_on_job_wall_seconds": on["job_wall_seconds"],
             "per_epoch": per_epoch_comparison,
         },
         "cache_stats": on["cache"],
