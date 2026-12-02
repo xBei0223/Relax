@@ -6,7 +6,7 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| [`reports/`](reports) | [4090 训练报告](reports/real_training_report.md)、[A100 实验计划](reports/a100_experiment_plan.md)、[A100 实验报告](reports/a100_training_report.md)、[Qwen A100 实验报告](reports/qwen_training_report.md) |
+| [`reports/`](reports) | [4090 训练报告](reports/real_training_report.md)、[A100 实验计划](reports/a100_experiment_plan.md)、[A100 实验报告](reports/a100_training_report.md)、[Qwen A100 实验报告](reports/qwen_training_report.md)、[最终提交对照报告](reports/final_benchmark_report.md) |
 | [`scripts/`](scripts) | SenseNova 的容器启动、Ray 启动、实验执行与资源采样脚本，[`configs/`](scripts/configs) 中的实验配置，MagicBrush 子集生成脚本，自包含逐样本记录与固定 schema ID 离线汇总工具 [`baseline_tracker.py`](scripts/baseline_tracker.py)，面向最终提交的 `cache-off` / `cache-on` 实际负载对照与汇总脚本 [`run_final_benchmark.py`](scripts/run_final_benchmark.py)，性能、数值、资源与释放的汇总及审查脚本；[`qwen/`](scripts/qwen) 下存放 Qwen-Image-Edit 的容器启动脚本、完整规模实验队列与汇总脚本（[`qwen/real_run/`](scripts/qwen/real_run)）及 DiffSynth 参考对照脚本（[`qwen/reference/`](scripts/qwen/reference)） |
 | `raw/` | 不在分支中；从 Release 下载原始日志压缩包并解压到此目录后，报告中的日志链接即可打开 |
 
@@ -17,6 +17,7 @@
 | 4090 实验代码（SenseNova） | PR 提交 [`60706131f2b01db708dbc3f57c5c9e9f8cd8ffe5`](https://github.com/xBei0223/Relax/commit/60706131f2b01db708dbc3f57c5c9e9f8cd8ffe5) |
 | A100 实验代码（SenseNova） | 分支 [`task17/a100-experiments`](https://github.com/xBei0223/Relax/tree/task17/a100-experiments)，提交 [`9783ebe924323c9742fbd735fb850f93a0a157f0`](https://github.com/xBei0223/Relax/commit/9783ebe924323c9742fbd735fb850f93a0a157f0)：PR 的缓存实现，加默认关闭的实验诊断与 FSDP profiler rank 名称修复 |
 | A100 实验代码（Qwen-Image-Edit） | 分支 [`task17/qwen-experiments`](https://github.com/xBei0223/Relax/tree/task17/qwen-experiments)，提交 [`44a54ab67c5332fcbb32d83703849a2e31fe5766`](https://github.com/xBei0223/Relax/commit/44a54ab67c5332fcbb32d83703849a2e31fe5766)：Qwen-Image-Edit SFT 适配、公共缓存接入、DCP 导出、启动脚本与离线测试夹具 |
+| PR 最终提交双模型对照代码 | 分支 `feat/frozen-conditioning-cache`，提交 `14b976abe0baf070e228414b9ab440fa0635165f`（`14b976a`）：PR `#571` 最终提交（内存态 `ConditionTracker`、单步增量缓存指标、跨 rank 阶段聚合与双模型缓存接入） |
 | 基础镜像 | `ghcr.io/redai-studio/relaxrl@sha256:cd431e1094646c347aa97bc9cb8c5ac8315d4e72b0b6321f1cafd1ae12e680c6`；Qwen 实验在其基础上按 ABI 约束升级 `transformers==5.16.0` 与 `tokenizers==0.23.2`、应用 `docker/patch/sglang/v0.5.17-transformers5-compat.patch`，提交为 `relaxrl:task17-qwen`（ID `728f53049933`） |
 | 模型 | `sensenova/SenseNova-U1.5-8B-MoT` revision `a2462cc1b549bace2c0896143bbbcbb3fa217c76`；`Qwen/Qwen-Image-Edit-2509` revision `d3968ef930e841f4c73640fb8afa3b306a78167e`（DiffSynth 参考仓库提交 `f7b7db96a2572e69693d85e78a1d29d9e8489ef3`） |
 | 数据 | `osunlp/MagicBrush` revision `6c254560879df7851233ea0fd2ae2a62764d0ef2`；[`prepare_magicbrush.py`](scripts/prepare_magicbrush.py) 按 `train-*` 分片文件名顺序取前 128、256、512 行，128 行子集 metadata 的 SHA256 为 `3311ec0f682a80447ef1ac0f0f8567062269c944bbe9dcae488fc6b2c882def9` |
@@ -28,6 +29,7 @@
 | `task17-4090-raw-20261112.tar.zst` | `569a9c6296a82397b49d7ef311aefc03ceb86617bfbd3080ab426a3d836e9bff` | 4090 的 12 次训练、冒烟运行与官方镜像测试，解压后为 `task17-docker-experiments-20261112/`，共 277 项、8.63 MiB |
 | `task17-a100-raw-20261114.tar.zst` | `7110fad6cc0e2df5a9e95121d1fd7eb7bcb0fe172bb8b8d60b181412d8787a8b` | A100 SenseNova 的全部实验、准备记录、CPU 验证与统一审查，解压后为 `task17-a100-experiments-20261114/`，共 2371 项、2.25 GiB |
 | `task17-qwen-a100-raw-20261120.tar.zst` | `20cdec91bda72003d4977ec671137fa9d466a9e97a01c10cb4f356c61c6af4ab` | A100 Qwen-Image-Edit 的 5 项 GPU 单元测试、8 组完整规模 DiffSynth 参考对照与 13 次完整规模实验队列（含汇总 JSON 与 `remote-sha256.txt`），解压后为 `task17-qwen-experiments-20261120/`，共 305 项、19.55 MiB |
+| `task17-final-14b976a-raw-20261203.tar.zst` | `013286c8c38e65001fa64ef08a6f0bf4ebf4e104692d65b0afeb8cb59f8e889e` | PR 最终提交 `14b976a` 在 `2 × A100-SXM4-80GB` 上的 6 项双 GPU 单元测试以及 SenseNova、Qwen-Image-Edit 各 96 步 `cache-off` / `cache-on` 负载对照（含汇总 JSON 与 `remote-sha256.txt`），解压后为 `task17-final-benchmark-14b976a-20261203/`，共 78 项、1.86 MiB |
 
 每个实验目录包含生效配置、Git 状态、依赖列表、`nvidia-smi`、Ray 任务日志、TensorBoard 事件、5 秒资源采样与追踪器统计；比较与审查结果为同目录、`a100-orchestration-20261114/` 或 `qwen-campaign-20261120/summary/` 中的 JSON。A100 产物中的 `preparation/full-server-sha256-20261115.txt` 与 Qwen 产物中的 `qwen-campaign-20261120/remote-sha256.txt` 为服务器端文件的 SHA256 清单。
 
@@ -40,6 +42,7 @@ mkdir -p raw
 zstd -dc task17-4090-raw-20261112.tar.zst | tar -xf - -C raw
 zstd -dc task17-a100-raw-20261114.tar.zst | tar -xf - -C raw
 zstd -dc task17-qwen-a100-raw-20261120.tar.zst | tar -xf - -C raw
+zstd -dc task17-final-14b976a-raw-20261203.tar.zst | tar -xf - -C raw
 ```
 
 ## 复跑

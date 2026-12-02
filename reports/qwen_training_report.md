@@ -1,6 +1,6 @@
 # Qwen-Image-Edit SFT 完整规模训练与对照报告
 
-[材料说明](../README.md) · [4090 训练报告](real_training_report.md) · [A100 实验报告](a100_training_report.md) · [PR 正文](https://github.com/redai-studio/Relax/pull/571)
+[材料说明](../README.md) · [4090 训练报告](real_training_report.md) · [A100 实验报告](a100_training_report.md) · [最终提交对照报告](final_benchmark_report.md) · [PR 正文](https://github.com/redai-studio/Relax/pull/571)
 
 本报告记录 2026-11-20（Asia/Shanghai）在 `2 × NVIDIA A100-SXM4-80GB` 环境中基于完整规模 `Qwen/Qwen-Image-Edit-2509` 完成的 GPU 单元测试、DiffSynth 独立参考对照与 13 次完整规模 SFT 实验队列。实验覆盖 R1 在线基线、R2 第二种模型共用公共缓存、R3–R5 训练数值一致、R6–R7 端到端性能与回本条件、R8 容量与资源以及 R9 独立复跑材料。
 
